@@ -2,7 +2,9 @@ package scalers
 
 import (
 	"context"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/go-logr/logr"
 
@@ -214,5 +216,201 @@ func TestParsePostgreSQLMetadata(t *testing.T) {
 		if err == nil && testData.raisesError {
 			t.Error("Expected error but got success")
 		}
+	}
+}
+
+var testPodIdentityAwsPostgreSQLMetadata = map[string]string{
+	"query":            "test_query",
+	"targetQueryValue": "5",
+	"host":             "test.abc123.eu-west-1.rds.amazonaws.com",
+	"port":             "5432",
+	"dbName":           "testDb",
+	"userName":         "user",
+	"sslmode":          "require",
+	"awsRegion":        "eu-west-1",
+}
+
+func TestPodIdentityAwsPostgreSQLConnectionStringGeneration(t *testing.T) {
+	for _, provider := range []kedav1alpha1.PodIdentityProvider{
+		kedav1alpha1.PodIdentityProviderAws,
+		kedav1alpha1.PodIdentityProviderAwsEKS,
+	} {
+		meta, podIdentity, err := parsePostgreSQLMetadata(logr.Discard(), &scalersconfig.ScalerConfig{
+			TriggerMetadata: testPodIdentityAwsPostgreSQLMetadata,
+			AuthParams:      map[string]string{"awsRoleArn": "arn:aws:iam::123456789012:role/keda"},
+			PodIdentity:     kedav1alpha1.AuthPodIdentity{Provider: provider},
+			TriggerIndex:    0,
+		})
+		if err != nil {
+			t.Fatal("Could not parse metadata:", err)
+		}
+
+		expected := "host=test.abc123.eu-west-1.rds.amazonaws.com port=5432 user=user dbname=testDb sslmode=require %PASSWORD%"
+		if meta.Connection != expected {
+			t.Errorf("Error generating connectionString, expected '%s' and get '%s'", expected, meta.Connection)
+		}
+
+		if podIdentity.Provider != provider {
+			t.Errorf("Expected pod identity provider '%s' and got '%s'", provider, podIdentity.Provider)
+		}
+
+		if meta.awsAuthContext.awsAuthorization.AwsRegion != "eu-west-1" {
+			t.Errorf("Expected awsRegion 'eu-west-1' and got '%s'", meta.awsAuthContext.awsAuthorization.AwsRegion)
+		}
+
+		if meta.awsAuthContext.awsAuthorization.AwsRoleArn != "arn:aws:iam::123456789012:role/keda" {
+			t.Errorf("Unexpected role arn '%s'", meta.awsAuthContext.awsAuthorization.AwsRoleArn)
+		}
+	}
+}
+
+func TestPodIdentityAwsPostgreSQLMetadataValidation(t *testing.T) {
+	tests := map[string]struct {
+		override map[string]string
+		wantErr  string
+	}{
+		"missing awsRegion": {
+			override: map[string]string{"awsRegion": ""},
+			wantErr:  "no awsRegion given",
+		},
+		"missing host": {
+			override: map[string]string{"host": ""},
+			wantErr:  "no host given",
+		},
+		"missing port": {
+			override: map[string]string{"port": ""},
+			wantErr:  "no port given",
+		},
+		"missing userName": {
+			override: map[string]string{"userName": ""},
+			wantErr:  "no userName given",
+		},
+		"missing dbName": {
+			override: map[string]string{"dbName": ""},
+			wantErr:  "no dbName given",
+		},
+		"missing sslmode": {
+			override: map[string]string{"sslmode": ""},
+			wantErr:  "no sslmode given",
+		},
+		"multiple hosts": {
+			override: map[string]string{"host": "host1,host2"},
+			wantErr:  "only a single host is supported",
+		},
+		"connection string": {
+			override: map[string]string{"connection": "postgresql://localhost:5432"},
+			wantErr:  "connection string is not supported",
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			// The region falls back to the environment, so a machine or CI runner
+			// that exports these would otherwise mask the missing awsRegion case.
+			t.Setenv("AWS_REGION", "")
+			t.Setenv("AWS_DEFAULT_REGION", "")
+
+			metadata := map[string]string{}
+			for k, v := range testPodIdentityAwsPostgreSQLMetadata {
+				metadata[k] = v
+			}
+			authParams := map[string]string{"awsRoleArn": "arn:aws:iam::123456789012:role/keda"}
+			for k, v := range tt.override {
+				if k == "connection" {
+					authParams[k] = v
+					continue
+				}
+				metadata[k] = v
+			}
+
+			_, _, err := parsePostgreSQLMetadata(logr.Discard(), &scalersconfig.ScalerConfig{
+				TriggerMetadata: metadata,
+				AuthParams:      authParams,
+				PodIdentity:     kedav1alpha1.AuthPodIdentity{Provider: kedav1alpha1.PodIdentityProviderAws},
+			})
+			if err == nil {
+				t.Fatalf("Expected error containing %q but got success", tt.wantErr)
+			}
+			if !strings.Contains(err.Error(), tt.wantErr) {
+				t.Errorf("Expected error containing %q, got %q", tt.wantErr, err.Error())
+			}
+		})
+	}
+}
+
+func TestPostgreSQLAccessTokenExpired(t *testing.T) {
+	tests := map[string]struct {
+		provider  kedav1alpha1.PodIdentityProvider
+		expiresOn time.Time
+		want      bool
+	}{
+		"aws token still fresh":     {provider: kedav1alpha1.PodIdentityProviderAws, expiresOn: time.Now().Add(10 * time.Minute), want: false},
+		"aws token inside renewal":  {provider: kedav1alpha1.PodIdentityProviderAws, expiresOn: time.Now().Add(30 * time.Second), want: true},
+		"aws token expired":         {provider: kedav1alpha1.PodIdentityProviderAws, expiresOn: time.Now().Add(-time.Minute), want: true},
+		"aws eks token still fresh": {provider: kedav1alpha1.PodIdentityProviderAwsEKS, expiresOn: time.Now().Add(10 * time.Minute), want: false},
+		"no pod identity":           {provider: kedav1alpha1.PodIdentityProviderNone, want: false},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			s := postgreSQLScaler{
+				metadata:    &postgreSQLMetadata{awsAuthContext: awsAuthContext{expiresOn: tt.expiresOn}},
+				podIdentity: kedav1alpha1.AuthPodIdentity{Provider: tt.provider},
+				logger:      logr.Discard(),
+			}
+			if got := s.accessTokenExpired(); got != tt.want {
+				t.Errorf("expected %v, got %v", tt.want, got)
+			}
+		})
+	}
+}
+
+func TestInjectPassword(t *testing.T) {
+	// A presigned RDS IAM token is a query string; $ must not be treated as a
+	// regexp capture group expansion.
+	got := injectPassword("host=db port=5432 %PASSWORD%", "X-Amz-Signature=abc$1def")
+	expected := "host=db port=5432 password=X-Amz-Signature=abc$1def"
+	if got != expected {
+		t.Errorf("expected %q, got %q", expected, got)
+	}
+}
+
+func TestPodIdentityAwsPostgreSQLRegionFromEnv(t *testing.T) {
+	tests := map[string]struct {
+		awsRegion        string
+		envRegion        string
+		envDefaultRegion string
+		want             string
+	}{
+		"explicit awsRegion wins":      {awsRegion: "eu-west-1", envRegion: "us-east-1", envDefaultRegion: "us-east-2", want: "eu-west-1"},
+		"falls back to AWS_REGION":     {envRegion: "us-east-1", want: "us-east-1"},
+		"falls back to default region": {envDefaultRegion: "us-east-2", want: "us-east-2"},
+		"AWS_REGION beats default":     {envRegion: "us-east-1", envDefaultRegion: "us-east-2", want: "us-east-1"},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv("AWS_REGION", tt.envRegion)
+			t.Setenv("AWS_DEFAULT_REGION", tt.envDefaultRegion)
+
+			metadata := map[string]string{}
+			for k, v := range testPodIdentityAwsPostgreSQLMetadata {
+				metadata[k] = v
+			}
+			metadata["awsRegion"] = tt.awsRegion
+
+			meta, _, err := parsePostgreSQLMetadata(logr.Discard(), &scalersconfig.ScalerConfig{
+				TriggerMetadata: metadata,
+				AuthParams:      map[string]string{"awsRoleArn": "arn:aws:iam::123456789012:role/keda"},
+				PodIdentity:     kedav1alpha1.AuthPodIdentity{Provider: kedav1alpha1.PodIdentityProviderAws},
+			})
+			if err != nil {
+				t.Fatal("Could not parse metadata:", err)
+			}
+
+			if meta.awsAuthContext.awsAuthorization.AwsRegion != tt.want {
+				t.Errorf("Expected awsRegion %q and got %q", tt.want, meta.awsAuthContext.awsAuthorization.AwsRegion)
+			}
+		})
 	}
 }

@@ -43,6 +43,7 @@ require (
 	github.com/aws/aws-sdk-go-v2 v1.49.1
 	github.com/aws/aws-sdk-go-v2/config v1.33.29
 	github.com/aws/aws-sdk-go-v2/credentials v1.21.10
+	github.com/aws/aws-sdk-go-v2/feature/rds/auth v1.7.16
 	github.com/aws/aws-sdk-go-v2/service/amp v1.56.0
 	github.com/aws/aws-sdk-go-v2/service/cloudwatch v1.78.0
 	github.com/aws/aws-sdk-go-v2/service/dynamodb v1.75.0
